@@ -316,11 +316,10 @@ void TentacleWsClient::handleTextMessage(const char* text, size_t length) {
         String state  = params["state"] | "idle";
         bool thinking = (state == "thinking");
         if (_idle->isLowBattery()) {
-            // Stay locked in low-battery mode; do not wake LEDs or active animations
+            // Stay locked in low-battery mode; do not wake active animations
             return;
         }
         _face->setThinking(thinking);
-        _led->setHostThinking(thinking);
         if (thinking) {
             _idle->notifyCloudCommand(15000);
         }

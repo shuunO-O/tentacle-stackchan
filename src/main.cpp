@@ -7,6 +7,7 @@
 #include "ws_client.h"
 
 #include <Arduino.h>
+#include <M5StackChan.h>
 #include <esp_task_wdt.h>
 
 namespace {
@@ -20,7 +21,49 @@ IdleBehavior g_idle;
 ConfigPortal g_portal;
 TentacleWsClient g_ws;
 
-uint32_t g_portalRebootAt = 0;
+uint32_t g_portalRebootAt   = 0;
+uint32_t g_screenHoldStart  = 0;
+int g_screenHoldLastSec     = -1;
+
+void enterPortalMode();
+
+void pollScreenPortalHold() {
+    constexpr uint32_t kShowHintMs = 1500;
+    constexpr uint32_t kTriggerMs  = 5000;
+
+    if (M5.Touch.getCount() > 0) {
+        uint32_t now = millis();
+        if (g_screenHoldStart == 0) {
+            g_screenHoldStart   = now;
+            g_screenHoldLastSec = -1;
+            return;
+        }
+        uint32_t held = now - g_screenHoldStart;
+        if (held >= kTriggerMs) {
+            g_screenHoldStart   = 0;
+            g_screenHoldLastSec = -1;
+            g_face.clearText();
+            Serial.println(F("[portal] Triggered by 5s screen hold."));
+            enterPortalMode();
+            return;
+        }
+        if (held >= kShowHintMs) {
+            int remain = static_cast<int>((kTriggerMs - held + 999) / 1000);
+            if (remain != g_screenHoldLastSec) {
+                g_screenHoldLastSec = remain;
+                char msg[64];
+                snprintf(msg, sizeof(msg), "继续按住屏幕进入配网 (%ds)", remain);
+                g_face.setText(String(msg), 2000);
+            }
+        }
+    } else if (g_screenHoldStart != 0) {
+        if (g_screenHoldLastSec >= 0) {
+            g_face.clearText();
+        }
+        g_screenHoldStart   = 0;
+        g_screenHoldLastSec = -1;
+    }
+}
 
 void setupWatchdog() {
 #if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
@@ -149,13 +192,12 @@ void loop() {
     }
 
     g_hw.update();
-    g_ws.update();
-
-    if (g_ws.wifiExhaustedNeedsPortal()) {
-        Serial.println(F("[wifi] Configured networks unreachable; opening setup portal."));
-        enterPortalMode();
+    pollScreenPortalHold();
+    if (g_portal.isActive()) {
         return;
     }
+
+    g_ws.update();
 
     HardwareTelemetry t = g_hw.readTelemetry();
     g_idle.update(g_hw, g_face, g_led, t);
