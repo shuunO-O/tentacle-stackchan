@@ -11,11 +11,13 @@ constexpr int kMinPitchTenths = 50;     // 5.0 deg hard floor (avoid stall at 0)
 constexpr int kMaxPitchTenths = 850;    // 85.0 deg hard ceiling (avoid stall at 90)
 
 // CoreS3 onboard LTR-553ALS-WA proximity & ambient light sensor (internal I2C)
-constexpr uint8_t kLtr553Addr       = 0x23;
-constexpr uint8_t kLtrRegAlsContr   = 0x80;
-constexpr uint8_t kLtrRegPsContr    = 0x81;
-constexpr uint8_t kLtrRegAlsDataCh1 = 0x88;
-constexpr uint8_t kLtrRegPsData0    = 0x8D;
+constexpr uint8_t kLtr553Addr        = 0x23;
+constexpr uint8_t kLtrRegAlsContr    = 0x80;
+constexpr uint8_t kLtrRegPsContr     = 0x81;
+constexpr uint8_t kLtrRegAlsMeasRate = 0x85;
+constexpr uint8_t kLtrRegAlsDataCh1  = 0x88;
+constexpr uint8_t kLtrRegAlsPsStatus = 0x8C;
+constexpr uint8_t kLtrRegPsData0     = 0x8D;
 }  // namespace
 
 void HardwareController::begin(float panOffsetDeg, float pitchZeroDeg) {
@@ -72,14 +74,33 @@ void HardwareController::applyAngles(float panDeg, float tiltDeg, float speed01,
     int pitchTenths = static_cast<int>(roundf((_pitchZeroDeg + clampedTilt) * 10.0f));
     pitchTenths     = constrain(pitchTenths, kMinPitchTenths, kMaxPitchTenths);
 
-    int bspSpeed    = constrain(static_cast<int>(roundf(constrain(speed01, 0.1f, 1.0f) * 900.0f)), 100, 950);
+    int bspSpeed    = constrain(static_cast<int>(roundf(220.0f + constrain(speed01, 0.1f, 1.0f) * 730.0f)), 220, 950);
 
     M5StackChan.setServoPowerEnabled(true);
     M5StackChan.Motion.setAutoTorqueReleaseEnabled(releaseAfter);
     M5StackChan.Motion.move(yawTenths, pitchTenths, bspSpeed);
 
-    _lastPanDeg  = -static_cast<float>(yawTenths) / 10.0f - _panOffsetDeg;
-    _lastTiltDeg = static_cast<float>(pitchTenths) / 10.0f - _pitchZeroDeg;
+    _lastPanDeg     = -static_cast<float>(yawTenths) / 10.0f - _panOffsetDeg;
+    _lastTiltDeg    = static_cast<float>(pitchTenths) / 10.0f - _pitchZeroDeg;
+    _motionTracking = true;
+    _motionSettled  = false;
+    _motionStartMs  = millis();
+}
+
+bool HardwareController::consumeMotionSettled() {
+    if (!_motionSettled) return false;
+    _motionSettled = false;
+    return true;
+}
+
+void HardwareController::updateMotionTracking(uint32_t now) {
+    if (!_motionTracking || _presetActive) return;
+    uint32_t elapsed = now - _motionStartMs;
+    if (elapsed < 220) return;
+    if (!M5StackChan.Motion.isMoving() || elapsed >= 2200) {
+        _motionTracking = false;
+        _motionSettled  = true;
+    }
 }
 
 bool HardwareController::moveHead(bool hasPan, float panDeg, bool hasTilt, float tiltDeg, float speed01, bool releaseAfter) {
@@ -151,10 +172,19 @@ void HardwareController::updatePreset(uint32_t now) {
 }
 
 void HardwareController::initLtr553() {
-    // Enable ALS (active mode, gain 1x) and PS (active mode) on CoreS3 internal I2C
-    bool ok1 = M5.In_I2C.writeRegister8(kLtr553Addr, kLtrRegAlsContr, 0x01, 400000);
-    bool ok2 = M5.In_I2C.writeRegister8(kLtr553Addr, kLtrRegPsContr, 0x03, 400000);
-    _ltrAvailable = (ok1 && ok2);
+    // Enable ALS (active mode, 8x gain for reading through CoreS3 dark glass) + 100ms integration
+    bool ok1 = M5.In_I2C.writeRegister8(kLtr553Addr, kLtrRegAlsContr, 0x0D, 400000);
+    bool ok2 = M5.In_I2C.writeRegister8(kLtr553Addr, kLtrRegAlsMeasRate, 0x03, 400000);
+    bool ok3 = M5.In_I2C.writeRegister8(kLtr553Addr, kLtrRegPsContr, 0x03, 400000);
+    _ltrAvailable = (ok1 && ok2 && ok3);
+}
+
+void HardwareController::reinitAfterCamera() {
+    // Re-acquire internal I2C after esp_camera_deinit() and restore onboard sensors
+    M5.In_I2C.begin();
+    delay(15);
+    initLtr553();
+    M5StackChan.TouchSensor.recalibrate();
 }
 
 void HardwareController::emit(const char* kind, const String& jsonData) {
@@ -163,21 +193,108 @@ void HardwareController::emit(const char* kind, const String& jsonData) {
     }
 }
 
-void HardwareController::pollTouch() {
-    auto& ts = M5StackChan.TouchSensor;
-    if (ts.wasSwipedForward()) {
-        emit("swipe_forward", F("{\"gesture\":\"swipe_forward\"}"));
-    } else if (ts.wasSwipedBackward()) {
-        emit("swipe_backward", F("{\"gesture\":\"swipe_backward\"}"));
-    } else if (ts.wasDoubleClicked()) {
-        emit("touch_head", F("{\"gesture\":\"double_click\"}"));
-    } else if (ts.wasHold()) {
-        emit("touch_head", F("{\"gesture\":\"hold\"}"));
-    } else if (ts.wasClicked()) {
-        const auto& intens = ts.getIntensities();
+void HardwareController::pollTouch(uint32_t now) {
+    auto& ts           = M5StackChan.TouchSensor;
+    const auto& intens = ts.getIntensities();
+    bool anyNow        = (intens[0] > 0 || intens[1] > 0 || intens[2] > 0);
+
+    auto pickPrimaryZone = [&]() -> int {
+        int best = -1;
+        uint8_t bestVal = 0;
+        for (int i = 0; i < 3; ++i) {
+            if (intens[i] > bestVal) {
+                bestVal = intens[i];
+                best    = i;
+            }
+        }
+        return best;
+    };
+
+    if (anyNow) {
+        _touchLastSeenMs = now;
+        if (!_touchActive) {
+            if (_touchPressStreak < 255) _touchPressStreak++;
+            if (_touchPressStreak >= 2) {
+                _touchActive         = true;
+                _touchGestureEmitted = false;
+                _touchStartMs        = now;
+                _touchZoneChanges    = 0;
+                for (int i = 0; i < 3; ++i) {
+                    _touchPeakZones[i] = intens[i];
+                }
+                int z           = pickPrimaryZone();
+                _touchFirstZone = z;
+                _touchLastZone  = z;
+                emit("touch_start", F("{}"));
+            }
+            return;
+        }
+
+        // Ongoing touch: accumulate peaks and track stroke trajectory
+        for (int i = 0; i < 3; ++i) {
+            if (intens[i] > _touchPeakZones[i]) {
+                _touchPeakZones[i] = intens[i];
+            }
+        }
+        int z = pickPrimaryZone();
+        if (z >= 0 && z != _touchLastZone) {
+            _touchLastZone = z;
+            _touchZoneChanges++;
+        }
+
+        uint32_t heldMs = now - _touchStartMs;
+        if (!_touchGestureEmitted) {
+            bool bspFwd  = ts.wasSwipedForward();
+            bool bspBack = ts.wasSwipedBackward();
+            bool spanned = (_touchFirstZone == 0 && _touchLastZone == 2 && _touchPeakZones[1] > 0 && heldMs >= 60);
+            bool revSpan = (_touchFirstZone == 2 && _touchLastZone == 0 && _touchPeakZones[1] > 0 && heldMs >= 60);
+
+            if (bspFwd || spanned) {
+                _touchGestureEmitted = true;
+                char buf[96];
+                snprintf(buf, sizeof(buf), "{\"gesture\":\"swipe_forward\",\"zones\":[%u,%u,%u]}",
+                         _touchPeakZones[0], _touchPeakZones[1], _touchPeakZones[2]);
+                emit("swipe_forward", String(buf));
+            } else if (bspBack || revSpan) {
+                _touchGestureEmitted = true;
+                char buf[96];
+                snprintf(buf, sizeof(buf), "{\"gesture\":\"swipe_backward\",\"zones\":[%u,%u,%u]}",
+                         _touchPeakZones[0], _touchPeakZones[1], _touchPeakZones[2]);
+                emit("swipe_backward", String(buf));
+            } else if (_touchZoneChanges >= 2 && heldMs >= 180) {
+                _touchGestureEmitted = true;
+                char buf[96];
+                snprintf(buf, sizeof(buf), "{\"gesture\":\"pet\",\"zones\":[%u,%u,%u]}",
+                         _touchPeakZones[0], _touchPeakZones[1], _touchPeakZones[2]);
+                emit("touch_head", String(buf));
+            } else if (heldMs >= 750) {
+                _touchGestureEmitted = true;
+                char buf[96];
+                snprintf(buf, sizeof(buf), "{\"gesture\":\"hold\",\"zones\":[%u,%u,%u]}",
+                         _touchPeakZones[0], _touchPeakZones[1], _touchPeakZones[2]);
+                emit("touch_head", String(buf));
+            }
+        }
+        return;
+    }
+
+    // No touch sampled right now
+    _touchPressStreak = 0;
+    if (!_touchActive) return;
+
+    // 70ms release debounce so light strokes don't split into multiple clicks
+    if (now - _touchLastSeenMs < 70) return;
+
+    _touchActive = false;
+    emit("touch_end", F("{}"));
+
+    if (!_touchGestureEmitted) {
+        bool isDouble = (_lastClickUpMs > 0 && (now - _lastClickUpMs) <= 450);
+        _lastClickUpMs = isDouble ? 0 : now;
         char buf[96];
-        snprintf(buf, sizeof(buf), "{\"gesture\":\"click\",\"zones\":[%u,%u,%u]}",
-                 intens[0], intens[1], intens[2]);
+        snprintf(buf, sizeof(buf), "{\"gesture\":\"%s\",\"zones\":[%u,%u,%u]}",
+                 isDouble ? "double_click" : "click",
+                 _touchPeakZones[0], _touchPeakZones[1], _touchPeakZones[2]);
         emit("touch_head", String(buf));
     }
 }
@@ -229,24 +346,34 @@ void HardwareController::pollEnv(uint32_t now) {
     if (!_ltrAvailable || (now - _lastEnvPollMs < 500)) return;
     _lastEnvPollMs = now;
 
-    uint8_t alsBuf[4] = {};
-    uint8_t psBuf[2]  = {};
-    if (M5.In_I2C.readRegister(kLtr553Addr, kLtrRegAlsDataCh1, alsBuf, 4, 400000)) {
-        uint16_t ch1 = static_cast<uint16_t>(alsBuf[0] | (alsBuf[1] << 8));
-        uint16_t ch0 = static_cast<uint16_t>(alsBuf[2] | (alsBuf[3] << 8));
-        int lux      = static_cast<int>((static_cast<uint32_t>(ch0) + static_cast<uint32_t>(ch1)) / 2);
-        if (_lastLux >= 0 && (now - _lastLightEvtMs > 15000)) {
-            int diff = abs(lux - _lastLux);
-            if ((_lastLux >= 40 && lux < 15) || (_lastLux < 15 && lux >= 40) || diff > 250) {
-                _lastLightEvtMs = now;
-                char buf[64];
-                snprintf(buf, sizeof(buf), "{\"lux\":%d,\"prev_lux\":%d}", lux, _lastLux);
-                emit("light_change", String(buf));
-            }
-        }
-        _lastLux = lux;
+    uint8_t status = 0;
+    if (!M5.In_I2C.readRegister(kLtr553Addr, kLtrRegAlsPsStatus, &status, 1, 400000)) {
+        return;
     }
 
+    // Bit 7 = ALS Data Invalid (1 = invalid), Bit 2 = ALS New Data
+    if ((status & 0x80) == 0 && (status & 0x04) != 0) {
+        uint8_t alsBuf[4] = {};
+        if (M5.In_I2C.readRegister(kLtr553Addr, kLtrRegAlsDataCh1, alsBuf, 4, 400000)) {
+            uint16_t ch1 = static_cast<uint16_t>(alsBuf[0] | (alsBuf[1] << 8));
+            uint16_t ch0 = static_cast<uint16_t>(alsBuf[2] | (alsBuf[3] << 8));
+            if (ch0 < 60000 && ch1 < 60000) {
+                int lux = static_cast<int>((static_cast<uint32_t>(ch0) + static_cast<uint32_t>(ch1)) / 2);
+                if (_lastLux >= 0 && (now - _lastLightEvtMs > 15000)) {
+                    int diff = abs(lux - _lastLux);
+                    if ((_lastLux >= 40 && lux < 10) || (_lastLux < 10 && lux >= 40) || diff > 300) {
+                        _lastLightEvtMs = now;
+                        char buf[64];
+                        snprintf(buf, sizeof(buf), "{\"lux\":%d,\"prev_lux\":%d}", lux, _lastLux);
+                        emit("light_change", String(buf));
+                    }
+                }
+                _lastLux = lux;
+            }
+        }
+    }
+
+    uint8_t psBuf[2] = {};
     if (M5.In_I2C.readRegister(kLtr553Addr, kLtrRegPsData0, psBuf, 2, 400000)) {
         int prox = static_cast<int>((psBuf[0] | ((psBuf[1] & 0x07) << 8)));
         _lastProx = prox;
@@ -268,7 +395,8 @@ void HardwareController::update() {
     M5StackChan.update();
     uint32_t now = millis();
     updatePreset(now);
-    pollTouch();
+    updateMotionTracking(now);
+    pollTouch(now);
     pollImu(now);
     pollEnv(now);
 }

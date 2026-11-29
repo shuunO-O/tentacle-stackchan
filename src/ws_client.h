@@ -66,5 +66,5 @@ private:
     void handleWsEvent(WStype_t type, uint8_t* payload, size_t length);
     void handleTextMessage(const char* text, size_t length);
     void sendHello();
-    void sendAck(const String& cmdId, const char* status, const char* detail);
+    void sendAck(const String& cmdId, const char* status, const char* detail, bool useTargetPose = false);
 };

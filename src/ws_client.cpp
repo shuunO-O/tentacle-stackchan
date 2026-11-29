@@ -1,9 +1,12 @@
 #include "ws_client.h"
 
 #include "ca_certs.h"
+#include "camera_capture.h"
 
 #include <ArduinoJson.h>
 #include <WiFi.h>
+#include <esp_task_wdt.h>
+#include <mbedtls/base64.h>
 
 TentacleWsClient::ParsedUrl TentacleWsClient::parseWsUrl(const String& raw) {
     ParsedUrl out;
@@ -37,6 +40,9 @@ TentacleWsClient::ParsedUrl TentacleWsClient::parseWsUrl(const String& raw) {
     } else {
         hostPort = s.substring(0, slashIdx);
         out.path = s.substring(slashIdx);
+        if (out.path == "/") {
+            out.path = "/api/plugins/ext/stackchan/ws";
+        }
     }
 
     int colonIdx = hostPort.lastIndexOf(':');
@@ -206,13 +212,17 @@ void TentacleWsClient::sendHello() {
     caps.add("led_script");
     caps.add("show_text");
     caps.add("sensors");
+    caps.add("camera");
     String out;
     serializeJson(doc, out);
     _ws.sendTXT(out);
 }
 
-void TentacleWsClient::sendAck(const String& cmdId, const char* status, const char* detail) {
+void TentacleWsClient::sendAck(const String& cmdId, const char* status, const char* detail, bool useTargetPose) {
     HardwareTelemetry t = _hw->readTelemetry();
+    float reportPan     = useTargetPose ? _hw->targetPanDeg() : t.pan_deg;
+    float reportTilt    = useTargetPose ? _hw->targetTiltDeg() : t.tilt_deg;
+
     JsonDocument doc;
     doc["type"]   = "ack";
     doc["id"]     = cmdId;
@@ -221,8 +231,8 @@ void TentacleWsClient::sendAck(const String& cmdId, const char* status, const ch
         doc["detail"] = detail;
     }
     JsonObject st    = doc["state"].to<JsonObject>();
-    st["pan"]        = roundf(t.pan_deg * 10.0f) / 10.0f;
-    st["tilt"]       = roundf(t.tilt_deg * 10.0f) / 10.0f;
+    st["pan"]        = roundf(reportPan * 10.0f) / 10.0f;
+    st["tilt"]       = roundf(reportTilt * 10.0f) / 10.0f;
     st["mood"]       = _face->currentMood();
     st["led_script"] = _led->currentScriptName();
     st["power_mode"] = _idle->modeName();
@@ -330,6 +340,7 @@ void TentacleWsClient::handleTextMessage(const char* text, size_t length) {
         float speed       = params["speed"] | 0.5f;
         bool releaseAfter = params["release_after"] | true;
         bool ok           = false;
+        bool useTarget = false;
         if (params["preset"].is<const char*>()) {
             ok = _hw->playPreset(params["preset"].as<const char*>(), speed, releaseAfter);
         } else {
@@ -338,8 +349,9 @@ void TentacleWsClient::handleTextMessage(const char* text, size_t length) {
             float pan    = params["pan"] | 0.0f;
             float tilt   = params["tilt"] | 0.0f;
             ok           = _hw->moveHead(hasPan, pan, hasTilt, tilt, speed, releaseAfter);
+            useTarget    = ok;
         }
-        sendAck(cmdId, ok ? "executed" : "error", ok ? "ok" : "invalid_head_params");
+        sendAck(cmdId, ok ? "executed" : "error", ok ? "ok" : "invalid_head_params", useTarget);
         return;
     }
 
@@ -377,6 +389,83 @@ void TentacleWsClient::handleTextMessage(const char* text, size_t length) {
         return;
     }
 
+    if (action == "take_photo") {
+        if (lowBattery) {
+            sendAck(cmdId, "error", "low_battery_mode");
+            return;
+        }
+        String resolution = params["resolution"] | "vga";
+        resolution.toLowerCase();
+        int quality = params["quality"] | 75;
+
+        PhotoResult photo;
+        bool ok = captureCameraJpeg(resolution, quality, photo);
+        // Always restore internal I2C peripherals immediately after camera deinit
+        _hw->reinitAfterCamera();
+
+        if (!ok) {
+            sendAck(cmdId, "error", photo.error.isEmpty() ? "capture_failed" : photo.error.c_str());
+            return;
+        }
+
+        // Stream JPEG in ~6KB raw (~8KB base64) chunks to stay safely below WS/TLS frame limits
+        constexpr size_t kChunkRaw = 6000;
+        size_t totalChunks         = (photo.jpgLen + kChunkRaw - 1) / kChunkRaw;
+        size_t b64BufCap           = ((kChunkRaw + 2) / 3) * 4 + 4;
+        uint8_t* b64Buf            = static_cast<uint8_t*>(malloc(b64BufCap));
+        if (!b64Buf) {
+            photo.release();
+            sendAck(cmdId, "error", "out_of_memory");
+            return;
+        }
+
+        bool sendOk = true;
+        for (size_t seq = 0; seq < totalChunks; ++seq) {
+            esp_task_wdt_reset();
+            size_t offset = seq * kChunkRaw;
+            size_t n      = min(kChunkRaw, photo.jpgLen - offset);
+            size_t b64Len = 0;
+            if (mbedtls_base64_encode(b64Buf, b64BufCap, &b64Len, photo.jpgBuf + offset, n) != 0) {
+                sendOk = false;
+                break;
+            }
+            b64Buf[b64Len] = '\0';
+
+            String msg;
+            msg.reserve(b64Len + 180);
+            msg += "{\"type\":\"photo_chunk\",\"id\":\"";
+            msg += cmdId;
+            msg += "\",\"seq\":";
+            msg += String(static_cast<unsigned long>(seq));
+            msg += ",\"total\":";
+            msg += String(static_cast<unsigned long>(totalChunks));
+            msg += ",\"width\":";
+            msg += String(photo.width);
+            msg += ",\"height\":";
+            msg += String(photo.height);
+            msg += ",\"mime\":\"image/jpeg\",\"data\":\"";
+            msg += reinterpret_cast<const char*>(b64Buf);
+            msg += "\"}";
+
+            if (!_ws.sendTXT(msg)) {
+                sendOk = false;
+                break;
+            }
+            _ws.loop();
+            delay(10);
+        }
+
+        free(b64Buf);
+        photo.release();
+
+        if (!sendOk) {
+            sendAck(cmdId, "error", "photo_upload_failed");
+            return;
+        }
+        sendAck(cmdId, "executed", "ok");
+        return;
+    }
+
     sendAck(cmdId, "error", "unknown_action");
 }
 
@@ -396,7 +485,10 @@ void TentacleWsClient::update() {
                 String ping = "{\"type\":\"ping\",\"ts\":" + String(now) + "}";
                 _ws.sendTXT(ping);
             }
-            if (now - _lastTelemetryMs >= _idle->recommendedTelemetryMs()) {
+            if (_hw->consumeMotionSettled()) {
+                _lastTelemetryMs = now;
+                sendTelemetryNow();
+            } else if (now - _lastTelemetryMs >= _idle->recommendedTelemetryMs()) {
                 _lastTelemetryMs = now;
                 sendTelemetryNow();
             }

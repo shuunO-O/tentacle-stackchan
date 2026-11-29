@@ -48,6 +48,7 @@ bool IdleBehavior::notifyCloudCommand(uint32_t quietMs) {
         return false;
     }
     _lastActivityMs = now;
+    _darkSinceMs    = 0;
     uint32_t until  = now + quietMs;
     if (static_cast<int32_t>(until - _yieldUntilMs) > 0) {
         _yieldUntilMs = until;
@@ -171,22 +172,22 @@ void IdleBehavior::update(HardwareController& hw, FaceRenderer& face, LedPlayer&
         return;
     }
 
-    // 2. Ambient darkness tracking
+    // 2. Ambient darkness tracking (8x ALS gain: <= 2 indicates genuinely dark room)
+    uint32_t quietFor   = now - _lastActivityMs;
     bool darkSleepReady = false;
     if (_nightDimEnabled && t.ambient_lux >= 0) {
-        if (t.ambient_lux < 8) {
+        if (t.ambient_lux <= 2) {
             if (_darkSinceMs == 0) _darkSinceMs = now;
-            if (now - _darkSinceMs >= kDarkSleepAfterMs) {
+            if ((now - _darkSinceMs >= kDarkSleepAfterMs) && (quietFor >= kDarkSleepAfterMs)) {
                 darkSleepReady = true;
             }
-        } else if (t.ambient_lux > 20) {
+        } else if (t.ambient_lux >= 12) {
             _darkSinceMs = 0;
         }
     }
 
     // 3. Decide target power tier (Active / Idle / Sleep)
-    uint32_t quietFor = now - _lastActivityMs;
-    PowerMode target  = PowerMode::Active;
+    PowerMode target = PowerMode::Active;
     if (darkSleepReady && static_cast<int32_t>(now - _yieldUntilMs) >= 0) {
         target = PowerMode::Sleep;
     } else if (!t.charging && quietFor >= kBatterySleepAfterMs) {

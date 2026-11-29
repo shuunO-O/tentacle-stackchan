@@ -10,7 +10,7 @@ constexpr int kH = 240;
 
 void FaceRenderer::begin() {
     auto& disp = M5StackChan.Display();
-    disp.setRotation(1);
+    disp.setRotation(0);
     disp.setBrightness(180);
     disp.fillScreen(TFT_BLACK);
 

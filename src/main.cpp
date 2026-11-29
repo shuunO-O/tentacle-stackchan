@@ -68,8 +68,23 @@ void setup() {
 
     // Local tactile micro-reaction + event forwarding to cloud Tentacle
     g_hw.onEvent([](const char* kind, const String& data) {
+        if (strcmp(kind, "touch_start") == 0) {
+            if (g_idle.notifyLocalInteraction()) {
+                g_face.setMood("happy", 0.0f, 0.2f, 4500);
+            }
+            return;
+        }
+        if (strcmp(kind, "touch_end") == 0) {
+            if (!g_idle.isLowBattery() && g_face.currentMood() == "happy") {
+                g_face.setMood("happy", 0.0f, 0.15f, 1600);
+            }
+            return;
+        }
+
         Serial.printf("[event] %s %s\n", kind, data.c_str());
-        bool woke = g_idle.notifyLocalInteraction();
+
+        bool shouldWake = (strcmp(kind, "light_change") != 0 && strcmp(kind, "proximity_away") != 0);
+        bool woke       = shouldWake ? g_idle.notifyLocalInteraction() : false;
 
         if (woke) {
             if (strcmp(kind, "touch_head") == 0 || strcmp(kind, "swipe_forward") == 0 ||
