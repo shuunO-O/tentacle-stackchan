@@ -31,22 +31,26 @@ public:
     PowerMode mode() const { return _mode; }
     const char* modeName() const;
     bool isLowBattery() const { return _mode == PowerMode::LowBattery; }
+    bool isScreenOff() const { return _screenOff; }
     uint32_t recommendedTelemetryMs() const;
     uint32_t recommendedLoopDelayMs() const;
 
 private:
-    static constexpr uint32_t kIdleAfterMs          = 120000;  // 2 min without activity -> Idle
-    static constexpr uint32_t kBatterySleepAfterMs  = 600000;  // 10 min on battery -> Sleep
-    static constexpr uint32_t kDarkSleepAfterMs     = 60000;   // 60s dark -> Sleep
-    static constexpr int kLowBatteryEnterPct        = 15;
-    static constexpr int kLowBatteryExitPct         = 22;
+    static constexpr uint32_t kIdleAfterMs               = 120000;  // 2 min without activity -> Idle
+    static constexpr uint32_t kBatterySleepAfterMs       = 300000;  // 5 min on battery -> Sleep
+    static constexpr uint32_t kBatteryScreenOffAfterSleep = 120000; // +2 min in battery Sleep -> ScreenOff
+    static constexpr uint32_t kDarkSleepAfterMs          = 60000;   // 60s dark -> Sleep
+    static constexpr int kLowBatteryEnterPct             = 15;
+    static constexpr int kLowBatteryExitPct              = 22;
 
     bool _nightDimEnabled     = true;
     PowerMode _mode           = PowerMode::Active;
     bool _lastCharging        = false;
     bool _chargingKnown       = false;
+    bool _screenOff           = false;
 
     uint32_t _lastActivityMs  = 0;
+    uint32_t _sleepEnteredMs  = 0;
     uint32_t _darkSinceMs     = 0;
     uint32_t _yieldUntilMs    = 0;
     uint32_t _nextGlanceMs    = 0;

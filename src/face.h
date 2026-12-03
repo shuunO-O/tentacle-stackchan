@@ -6,8 +6,10 @@
 enum class NetIndicator : uint8_t {
     Offline,
     Connecting,
-    Online,
-    Portal,
+    OnlineWifi,
+    OnlineBle,
+    BleStandby,
+    Pairing,
 };
 
 class FaceRenderer {
@@ -25,8 +27,11 @@ public:
     void setFrameIntervalMs(uint32_t intervalMs);
     void setLowBatteryIndicator(bool lowBattery);
 
-    void showPortalScreen(const String& apSsid, const String& ipStr);
-    void exitPortalScreen();
+    void setPaused(bool paused);
+    bool isPaused() const { return _paused; }
+
+    void setScreenOff(bool off);
+    bool isScreenOff() const { return _screenOff; }
 
     const String& currentMood() const { return _mood; }
     const String& currentText() const { return _text; }
@@ -34,7 +39,9 @@ public:
 private:
     M5Canvas _canvas;
     bool _canvasReady    = false;
-    bool _portalScreen   = false;
+    bool _paused         = false;
+    bool _screenOff      = false;
+    uint8_t _brightness  = 180;
     bool _thinking       = false;
     NetIndicator _net    = NetIndicator::Offline;
 
@@ -50,9 +57,6 @@ private:
     String _text;
     uint32_t _textExpire = 0;
 
-    String _portalSsid;
-    String _portalIp;
-
     uint32_t _lastDrawMs  = 0;
     uint32_t _frameMs     = 33;
     bool _lowBattery      = false;
@@ -61,7 +65,6 @@ private:
     bool _blinking        = false;
 
     void drawFace(uint32_t now);
-    void drawPortal();
     void drawEyes(int cxL, int cxR, int cy, int dx, int dy, const String& mood, bool blinking);
     void drawMouth(int cx, int cy, const String& mood, uint32_t now);
     void drawExtras(int cxL, int cxR, int cy, const String& mood, uint32_t now);

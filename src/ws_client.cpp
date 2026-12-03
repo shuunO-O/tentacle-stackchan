@@ -60,7 +60,7 @@ TentacleWsClient::ParsedUrl TentacleWsClient::parseWsUrl(const String& raw) {
     return out;
 }
 
-void TentacleWsClient::begin(
+void TentacleWsClient::bind(
     const DeviceConfig& cfg,
     HardwareController& hw,
     FaceRenderer& face,
@@ -71,30 +71,118 @@ void TentacleWsClient::begin(
     _face = &face;
     _led  = &led;
     _idle = &idle;
-    _url  = parseWsUrl(cfg.server_url);
+}
 
+void TentacleWsClient::startWifi(const DeviceConfig& cfg) {
+    _cfg      = &cfg;
+    _bleMode  = false;
+    _bleOnline = false;
+    _bleSendFn = nullptr;
+
+    _url = parseWsUrl(cfg.server_url);
     _extraHeaders = "X-Tentacle-Device: " + cfg.device_id + "\r\n";
     _extraHeaders += "X-Tentacle-Device-Secret: " + cfg.device_secret;
     if (!cfg.device_cookie.isEmpty()) {
         _extraHeaders += "\r\nCookie: tentacle_device=" + cfg.device_cookie;
     }
 
+    _wsStarted      = false;
+    _wsConnected    = false;
+    _wifiConnecting = false;
+    _wifiSlotCursor = 0;
+    _wifiStartMs    = millis();
+    _wifiActive     = true;
+
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(true);
     // DTIM Modem-Sleep keeps WSS alive while cutting Wi-Fi radio draw by >50%
     WiFi.setSleep(WIFI_PS_MIN_MODEM);
-    _face->setNetIndicator(NetIndicator::Connecting);
+    if (_face) _face->setNetIndicator(NetIndicator::Connecting);
+    Serial.println(F("[net] Started Wi-Fi transport."));
+}
+
+void TentacleWsClient::stopWifi() {
+    if (_wsStarted) {
+        _ws.disconnect();
+    }
+    _wsStarted      = false;
+    _wsConnected    = false;
+    _wifiConnecting = false;
+    _wifiActive     = false;
+    _wifiStartMs    = 0;
+
+    WiFi.disconnect(true, false);
+    WiFi.mode(WIFI_OFF);
+
+    if (_led) _led->setHostThinking(false);
+    if (_face) _face->setThinking(false);
+    Serial.println(F("[net] Stopped Wi-Fi transport (WIFI_OFF)."));
+}
+
+void TentacleWsClient::enterBleMode(BleSendFn sendFn) {
+    stopWifi();
+    _bleMode   = true;
+    _bleOnline = false;
+    _bleSendFn = std::move(sendFn);
+    if (_face) _face->setNetIndicator(NetIndicator::BleStandby);
+}
+
+void TentacleWsClient::setBleRelayOnline(bool online) {
+    if (!_bleMode) return;
+    _bleOnline = online;
+    if (online) {
+        _lastPingMs      = millis();
+        _lastTelemetryMs = millis();
+        if (_face) _face->setNetIndicator(NetIndicator::OnlineBle);
+    } else {
+        if (_led) _led->setHostThinking(false);
+        if (_face) {
+            _face->setThinking(false);
+            _face->setNetIndicator(NetIndicator::BleStandby);
+        }
+    }
+}
+
+void TentacleWsClient::onBleRelayMessage(const char* text, size_t length) {
+    if (!_bleMode) return;
+    handleTextMessage(text, length);
 }
 
 bool TentacleWsClient::isWifiConnected() const {
-    return WiFi.status() == WL_CONNECTED;
+    return _wifiActive && WiFi.status() == WL_CONNECTED;
+}
+
+bool TentacleWsClient::wifiAttemptTimedOut(uint32_t timeoutMs) const {
+    if (!_wifiActive) return false;
+    if (WiFi.status() == WL_CONNECTED) return false;
+    if (!_cfg || !_cfg->hasAnyWifi()) return true;
+    return (millis() - _wifiStartMs) >= timeoutMs;
+}
+
+String TentacleWsClient::wifiIpString() const {
+    if (!isWifiConnected()) return "";
+    return WiFi.localIP().toString();
+}
+
+String TentacleWsClient::wifiSsidString() const {
+    if (!isWifiConnected()) return "";
+    return WiFi.SSID();
+}
+
+bool TentacleWsClient::sendRawText(const String& text) {
+    if (_bleMode) {
+        if (!_bleOnline || !_bleSendFn) return false;
+        return _bleSendFn(text);
+    }
+    if (!_wsConnected) return false;
+    String copy = text;
+    return _ws.sendTXT(copy);
 }
 
 void TentacleWsClient::maintainWifi(uint32_t now) {
     if (WiFi.status() == WL_CONNECTED) {
         if (_wifiConnecting) {
-            _wifiConnecting   = false;
-            _wifiFailedCycles = 0;
+            _wifiConnecting = false;
             Serial.printf("[wifi] Connected: %s (IP %s, RSSI %d)\n",
                           WiFi.SSID().c_str(),
                           WiFi.localIP().toString().c_str(),
@@ -105,13 +193,14 @@ void TentacleWsClient::maintainWifi(uint32_t now) {
 
     if (_wsConnected) {
         _wsConnected = false;
-        _face->setNetIndicator(NetIndicator::Connecting);
+        if (_face) _face->setNetIndicator(NetIndicator::Connecting);
     }
 
-    if (_wifiConnecting && (now - _wifiAttemptMs < 12000)) {
+    if (_wifiConnecting && (now - _wifiAttemptMs < 7500)) {
         return;
     }
 
+    if (!_cfg) return;
     // Try next configured Wi-Fi slot
     for (int tried = 0; tried < DeviceConfig::kMaxWifiSlots; ++tried) {
         int idx              = _wifiSlotCursor % DeviceConfig::kMaxWifiSlots;
@@ -124,17 +213,12 @@ void TentacleWsClient::maintainWifi(uint32_t now) {
         WiFi.begin(slot.ssid.c_str(), slot.password.c_str());
         _wifiConnecting = true;
         _wifiAttemptMs  = now;
-        if (idx == DeviceConfig::kMaxWifiSlots - 1 || tried == DeviceConfig::kMaxWifiSlots - 1) {
-            _wifiFailedCycles++;
-        }
         return;
     }
-    _wifiFailedCycles++;
 }
 
 void TentacleWsClient::startWebSocket() {
-    if (!_url.valid) {
-        Serial.println(F("[ws] Invalid server_url; check config."));
+    if (!_url.valid || !_cfg || !_cfg->hasServer()) {
         return;
     }
 
@@ -164,6 +248,7 @@ void TentacleWsClient::startWebSocket() {
 }
 
 void TentacleWsClient::handleWsEvent(WStype_t type, uint8_t* payload, size_t length) {
+    if (!_wifiActive) return;
     switch (type) {
         case WStype_CONNECTED:
             _wsConnected      = true;
@@ -171,7 +256,7 @@ void TentacleWsClient::handleWsEvent(WStype_t type, uint8_t* payload, size_t len
             _ws.setReconnectInterval(_reconnectDelayMs);
             _lastPingMs      = millis();
             _lastTelemetryMs = millis();
-            _face->setNetIndicator(NetIndicator::Online);
+            if (_face) _face->setNetIndicator(NetIndicator::OnlineWifi);
             Serial.println(F("[ws] Connected to Tentacle."));
             sendHello();
             sendTelemetryNow();
@@ -179,9 +264,11 @@ void TentacleWsClient::handleWsEvent(WStype_t type, uint8_t* payload, size_t len
 
         case WStype_DISCONNECTED:
             _wsConnected = false;
-            _led->setHostThinking(false);
-            _face->setThinking(false);
-            _face->setNetIndicator(NetIndicator::Connecting);
+            if (_led) _led->setHostThinking(false);
+            if (_face) {
+                _face->setThinking(false);
+                _face->setNetIndicator(NetIndicator::Connecting);
+            }
             _reconnectDelayMs = min<uint32_t>(_reconnectDelayMs * 2, 30000);
             _ws.setReconnectInterval(_reconnectDelayMs);
             Serial.printf("[ws] Disconnected. Next reconnect in %lums\n", static_cast<unsigned long>(_reconnectDelayMs));
@@ -202,11 +289,12 @@ void TentacleWsClient::handleWsEvent(WStype_t type, uint8_t* payload, size_t len
 
 void TentacleWsClient::sendHello() {
     JsonDocument doc;
-    doc["type"]     = "hello";
-    doc["protocol"] = 1;
-    doc["firmware"] = kFirmwareVersion;
-    doc["board"]    = kBoardName;
-    JsonArray caps  = doc["capabilities"].to<JsonArray>();
+    doc["type"]      = "hello";
+    doc["protocol"]  = 1;
+    doc["firmware"]  = kFirmwareVersion;
+    doc["board"]     = kBoardName;
+    doc["transport"] = _bleMode ? "ble_relay" : "wifi";
+    JsonArray caps   = doc["capabilities"].to<JsonArray>();
     caps.add("move_head");
     caps.add("set_expression");
     caps.add("led_script");
@@ -215,7 +303,7 @@ void TentacleWsClient::sendHello() {
     caps.add("camera");
     String out;
     serializeJson(doc, out);
-    _ws.sendTXT(out);
+    sendRawText(out);
 }
 
 void TentacleWsClient::sendAck(const String& cmdId, const char* status, const char* detail, bool useTargetPose) {
@@ -239,17 +327,19 @@ void TentacleWsClient::sendAck(const String& cmdId, const char* status, const ch
 
     String out;
     serializeJson(doc, out);
-    _ws.sendTXT(out);
+    sendRawText(out);
 }
 
 void TentacleWsClient::sendTelemetryNow() {
-    if (!_wsConnected) return;
+    if (!isAnyTransportOnline()) return;
     HardwareTelemetry t = _hw->readTelemetry();
     JsonDocument doc;
     doc["type"]        = "telemetry";
     doc["battery_pct"] = t.battery_pct;
     doc["charging"]    = t.charging;
-    doc["wifi_rssi"]   = WiFi.RSSI();
+    if (_wifiActive && WiFi.status() == WL_CONNECTED) {
+        doc["wifi_rssi"] = WiFi.RSSI();
+    }
     doc["pan"]         = roundf(t.pan_deg * 10.0f) / 10.0f;
     doc["tilt"]        = roundf(t.tilt_deg * 10.0f) / 10.0f;
     doc["mood"]        = _face->currentMood();
@@ -261,11 +351,11 @@ void TentacleWsClient::sendTelemetryNow() {
 
     String out;
     serializeJson(doc, out);
-    _ws.sendTXT(out);
+    sendRawText(out);
 }
 
 void TentacleWsClient::sendSensorEvent(const char* kind, const String& jsonData) {
-    if (!_wsConnected) return;
+    if (!isAnyTransportOnline()) return;
     String out = "{\"type\":\"event\",\"kind\":\"";
     out += kind;
     out += "\",\"data\":";
@@ -273,14 +363,14 @@ void TentacleWsClient::sendSensorEvent(const char* kind, const String& jsonData)
     out += ",\"ts\":";
     out += String(millis() / 1000);
     out += "}";
-    _ws.sendTXT(out);
+    sendRawText(out);
 }
 
 void TentacleWsClient::handleTextMessage(const char* text, size_t length) {
     JsonDocument doc;
     DeserializationError err = deserializeJson(doc, text, length);
     if (err) {
-        Serial.printf("[ws] JSON error: %s\n", err.c_str());
+        Serial.printf("[proto] JSON error: %s\n", err.c_str());
         return;
     }
 
@@ -288,8 +378,15 @@ void TentacleWsClient::handleTextMessage(const char* text, size_t length) {
     if (strcmp(msgType, "welcome") == 0) {
         int intervalS = doc["heartbeat_interval_s"] | 25;
         _heartbeatMs  = static_cast<uint32_t>(constrain(intervalS, 10, 60)) * 1000;
-        Serial.printf("[ws] Welcome from Tentacle (device=%s, heartbeat=%ds)\n",
-                      doc["device_id"] | "?", intervalS);
+        Serial.printf("[proto] Welcome from Tentacle (device=%s, heartbeat=%ds, via=%s)\n",
+                      doc["device_id"] | "?", intervalS, _bleMode ? "ble_relay" : "wifi");
+        if (_bleMode) {
+            // Cloud WSS just came up through phone relay -> send hello & telemetry immediately
+            _lastPingMs      = millis();
+            _lastTelemetryMs = millis();
+            sendHello();
+            sendTelemetryNow();
+        }
         return;
     }
     if (strcmp(msgType, "ping") == 0) {
@@ -298,7 +395,7 @@ void TentacleWsClient::handleTextMessage(const char* text, size_t length) {
         pong["ts"]   = doc["ts"] | millis();
         String out;
         serializeJson(pong, out);
-        _ws.sendTXT(out);
+        sendRawText(out);
         return;
     }
     if (strcmp(msgType, "pong") == 0) {
@@ -308,15 +405,14 @@ void TentacleWsClient::handleTextMessage(const char* text, size_t length) {
         return;
     }
 
-    String cmdId          = doc["id"] | "";
-    String action         = doc["action"] | "";
+    String cmdId           = doc["id"] | "";
+    String action          = doc["action"] | "";
     JsonObjectConst params = doc["params"].as<JsonObjectConst>();
 
     if (action == "set_host_state") {
         String state  = params["state"] | "idle";
         bool thinking = (state == "thinking");
         if (_idle->isLowBattery()) {
-            // Stay locked in low-battery mode; do not wake active animations
             return;
         }
         _face->setThinking(thinking);
@@ -339,7 +435,7 @@ void TentacleWsClient::handleTextMessage(const char* text, size_t length) {
         float speed       = params["speed"] | 0.5f;
         bool releaseAfter = params["release_after"] | true;
         bool ok           = false;
-        bool useTarget = false;
+        bool useTarget    = false;
         if (params["preset"].is<const char*>()) {
             ok = _hw->playPreset(params["preset"].as<const char*>(), speed, releaseAfter);
         } else {
@@ -393,25 +489,34 @@ void TentacleWsClient::handleTextMessage(const char* text, size_t length) {
             sendAck(cmdId, "error", "low_battery_mode");
             return;
         }
-        String resolution = params["resolution"] | "vga";
+        String resolution = params["resolution"] | (_bleMode ? "qvga" : "vga");
         resolution.toLowerCase();
         int quality = params["quality"] | 75;
 
+        // Temporarily boost CPU clock for crisp camera DMA & JPEG encode
+        uint32_t prevCpuMhz = getCpuFrequencyMhz();
+        if (prevCpuMhz < 240) {
+            setCpuFrequencyMhz(240);
+        }
+
         PhotoResult photo;
         bool ok = captureCameraJpeg(resolution, quality, photo);
-        // Always restore internal I2C peripherals immediately after camera deinit
         _hw->reinitAfterCamera();
+
+        if (prevCpuMhz != getCpuFrequencyMhz()) {
+            setCpuFrequencyMhz(prevCpuMhz);
+        }
 
         if (!ok) {
             sendAck(cmdId, "error", photo.error.isEmpty() ? "capture_failed" : photo.error.c_str());
             return;
         }
 
-        // Stream JPEG in ~6KB raw (~8KB base64) chunks to stay safely below WS/TLS frame limits
-        constexpr size_t kChunkRaw = 6000;
-        size_t totalChunks         = (photo.jpgLen + kChunkRaw - 1) / kChunkRaw;
-        size_t b64BufCap           = ((kChunkRaw + 2) / 3) * 4 + 4;
-        uint8_t* b64Buf            = static_cast<uint8_t*>(malloc(b64BufCap));
+        // Smaller chunks on BLE relay keep each framed BLE transfer fast & safe
+        const size_t kChunkRaw = _bleMode ? 2400 : 6000;
+        size_t totalChunks     = (photo.jpgLen + kChunkRaw - 1) / kChunkRaw;
+        size_t b64BufCap       = ((kChunkRaw + 2) / 3) * 4 + 4;
+        uint8_t* b64Buf        = static_cast<uint8_t*>(malloc(b64BufCap));
         if (!b64Buf) {
             photo.release();
             sendAck(cmdId, "error", "out_of_memory");
@@ -446,12 +551,16 @@ void TentacleWsClient::handleTextMessage(const char* text, size_t length) {
             msg += reinterpret_cast<const char*>(b64Buf);
             msg += "\"}";
 
-            if (!_ws.sendTXT(msg)) {
+            if (!sendRawText(msg)) {
                 sendOk = false;
                 break;
             }
-            _ws.loop();
-            delay(10);
+            if (!_bleMode) {
+                _ws.loop();
+                delay(10);
+            } else {
+                delay(15);
+            }
         }
 
         free(b64Buf);
@@ -470,6 +579,29 @@ void TentacleWsClient::handleTextMessage(const char* text, size_t length) {
 
 void TentacleWsClient::update() {
     uint32_t now = millis();
+
+    if (_bleMode) {
+        if (_bleOnline) {
+            if (now - _lastPingMs >= _heartbeatMs) {
+                _lastPingMs = now;
+                String ping = "{\"type\":\"ping\",\"ts\":" + String(now) + "}";
+                sendRawText(ping);
+            }
+            if (_hw->consumeMotionSettled()) {
+                _lastTelemetryMs = now;
+                sendTelemetryNow();
+            } else if (now - _lastTelemetryMs >= _idle->recommendedTelemetryMs()) {
+                _lastTelemetryMs = now;
+                sendTelemetryNow();
+            }
+        }
+        return;
+    }
+
+    if (!_wifiActive) {
+        return;
+    }
+
     maintainWifi(now);
 
     if (WiFi.status() == WL_CONNECTED) {

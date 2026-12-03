@@ -51,7 +51,10 @@ void FaceRenderer::setNetIndicator(NetIndicator status) {
 }
 
 void FaceRenderer::setBrightness(uint8_t brightness) {
-    M5StackChan.Display().setBrightness(brightness);
+    _brightness = brightness;
+    if (!_screenOff) {
+        M5StackChan.Display().setBrightness(_brightness);
+    }
 }
 
 void FaceRenderer::setFrameIntervalMs(uint32_t intervalMs) {
@@ -62,29 +65,36 @@ void FaceRenderer::setLowBatteryIndicator(bool lowBattery) {
     _lowBattery = lowBattery;
 }
 
-void FaceRenderer::showPortalScreen(const String& apSsid, const String& ipStr) {
-    _portalScreen = true;
-    _portalSsid   = apSsid;
-    _portalIp     = ipStr;
-    _net          = NetIndicator::Portal;
-    drawPortal();
+void FaceRenderer::setPaused(bool paused) {
+    _paused = paused;
+    if (!paused && !_screenOff) {
+        M5StackChan.Display().setBrightness(_brightness);
+        _lastDrawMs = 0;
+    }
 }
 
-void FaceRenderer::exitPortalScreen() {
-    _portalScreen = false;
+void FaceRenderer::setScreenOff(bool off) {
+    if (_screenOff == off) return;
+    _screenOff = off;
+    auto& disp = M5StackChan.Display();
+    if (_screenOff) {
+        disp.setBrightness(0);
+        disp.fillScreen(TFT_BLACK);
+    } else {
+        disp.setBrightness(_brightness);
+        _lastDrawMs = 0;
+    }
 }
 
 void FaceRenderer::update() {
+    if (_paused || _screenOff) {
+        return;
+    }
     uint32_t now = millis();
     if (now - _lastDrawMs < _frameMs) {
         return;
     }
     _lastDrawMs = now;
-
-    if (_portalScreen) {
-        drawPortal();
-        return;
-    }
 
     if (_moodExpire > 0 && static_cast<int32_t>(now - _moodExpire) >= 0) {
         _mood       = _baseMood;
@@ -109,32 +119,6 @@ void FaceRenderer::update() {
     }
 
     drawFace(now);
-}
-
-void FaceRenderer::drawPortal() {
-    if (!_canvasReady) return;
-    _canvas.fillScreen(0x0841);
-    _canvas.setFont(&fonts::efontCN_16);
-    _canvas.setTextDatum(top_center);
-    _canvas.setTextColor(0x56BF);
-    _canvas.drawString("StackChan 配网模式", kW / 2, 22);
-
-    _canvas.drawRoundRect(16, 56, kW - 32, 152, 12, 0x39E7);
-    _canvas.setTextDatum(top_left);
-    _canvas.setTextColor(TFT_WHITE);
-    _canvas.drawString("1. 手机连接 Wi-Fi 热点:", 28, 72);
-    _canvas.setTextColor(0xFFE0);
-    _canvas.drawString(_portalSsid, 28, 96);
-
-    _canvas.setTextColor(TFT_WHITE);
-    _canvas.drawString("2. 浏览器打开配置页:", 28, 130);
-    _canvas.setTextColor(0x47E8);
-    _canvas.drawString("http://" + _portalIp, 28, 154);
-
-    _canvas.setTextColor(0x9CD3);
-    _canvas.drawString("填写 Wi-Fi、WSS 地址与密钥", 28, 184);
-
-    _canvas.pushSprite(&M5StackChan.Display(), 0, 0);
 }
 
 void FaceRenderer::drawEyes(int cxL, int cxR, int cy, int dx, int dy, const String& mood, bool blinking) {
@@ -262,12 +246,16 @@ void FaceRenderer::drawFace(uint32_t now) {
     uint16_t dotColor = 0x632C;
     if (_lowBattery) {
         dotColor = ((now / 700) % 2 == 0) ? 0xF800 : 0x4000;  // red low-battery pulse
-    } else if (_net == NetIndicator::Online) {
-        dotColor = 0x266B;  // emerald green
+    } else if (_net == NetIndicator::OnlineWifi) {
+        dotColor = 0x266B;  // emerald green (Wi-Fi)
+    } else if (_net == NetIndicator::OnlineBle) {
+        dotColor = 0x2D7F;  // bright blue (BLE relay active)
+    } else if (_net == NetIndicator::BleStandby) {
+        dotColor = ((now / 900) % 2 == 0) ? 0x249F : 0x10A5;  // calm blue pulse (BLE standby)
     } else if (_net == NetIndicator::Connecting) {
-        dotColor = ((now / 400) % 2 == 0) ? 0xFD20 : 0x4208;
-    } else if (_net == NetIndicator::Portal) {
-        dotColor = 0x56BF;
+        dotColor = ((now / 400) % 2 == 0) ? 0xFD20 : 0x4208;  // amber pulse
+    } else if (_net == NetIndicator::Pairing) {
+        dotColor = 0x56BF;  // cyan
     }
     _canvas.fillCircle(kW - 14, 14, 4, dotColor);
 

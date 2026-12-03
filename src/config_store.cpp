@@ -15,6 +15,16 @@ String maskSecret(const String& value) {
     }
     return value.substring(0, 3) + "***" + value.substring(value.length() - 3);
 }
+
+String normalizeNetMode(const String& raw) {
+    String m = raw;
+    m.trim();
+    m.toLowerCase();
+    if (m == "wifi" || m == "ble" || m == "auto") {
+        return m;
+    }
+    return "auto";
+}
 }  // namespace
 
 bool DeviceConfig::hasAnyWifi() const {
@@ -48,6 +58,8 @@ void ConfigStore::begin() {
     _cfg.device_id     = prefs.getString("dev_id", "");
     _cfg.device_secret = prefs.getString("dev_secret", "");
     _cfg.device_cookie = prefs.getString("dev_cookie", "");
+    _cfg.ble_pair_key  = prefs.getString("ble_key", "");
+    _cfg.net_mode      = normalizeNetMode(prefs.getString("net_mode", "auto"));
     _cfg.pan_offset    = prefs.getFloat("pan_off", 0.0f);
     _cfg.pitch_zero    = prefs.getFloat("pitch_zero", 15.0f);
     _cfg.night_dim     = prefs.getBool("night_dim", true);
@@ -69,6 +81,8 @@ void ConfigStore::save() {
     prefs.putString("dev_id", _cfg.device_id);
     prefs.putString("dev_secret", _cfg.device_secret);
     prefs.putString("dev_cookie", _cfg.device_cookie);
+    prefs.putString("ble_key", _cfg.ble_pair_key);
+    prefs.putString("net_mode", _cfg.net_mode);
     prefs.putFloat("pan_off", _cfg.pan_offset);
     prefs.putFloat("pitch_zero", _cfg.pitch_zero);
     prefs.putBool("night_dim", _cfg.night_dim);
@@ -84,6 +98,50 @@ void ConfigStore::factoryReset() {
     _cfg = DeviceConfig{};
 }
 
+void ConfigStore::upsertWifi(const String& ssid, const String& password) {
+    String cleanSsid = ssid;
+    cleanSsid.trim();
+    if (cleanSsid.isEmpty()) return;
+
+    for (int i = 0; i < DeviceConfig::kMaxWifiSlots; ++i) {
+        if (_cfg.wifi[i].ssid == cleanSsid) {
+            _cfg.wifi[i].password = password;
+            save();
+            return;
+        }
+    }
+    for (int i = 0; i < DeviceConfig::kMaxWifiSlots; ++i) {
+        if (_cfg.wifi[i].ssid.isEmpty()) {
+            _cfg.wifi[i].ssid     = cleanSsid;
+            _cfg.wifi[i].password = password;
+            save();
+            return;
+        }
+    }
+    // Shift slots down so newest Wi-Fi takes slot 0
+    for (int i = DeviceConfig::kMaxWifiSlots - 1; i > 0; --i) {
+        _cfg.wifi[i] = _cfg.wifi[i - 1];
+    }
+    _cfg.wifi[0].ssid     = cleanSsid;
+    _cfg.wifi[0].password = password;
+    save();
+}
+
+void ConfigStore::setNetMode(const String& mode) {
+    _cfg.net_mode = normalizeNetMode(mode);
+    save();
+}
+
+void ConfigStore::setBlePairKey(const String& hexKey) {
+    _cfg.ble_pair_key = hexKey;
+    save();
+}
+
+void ConfigStore::clearBlePairKey() {
+    _cfg.ble_pair_key = "";
+    save();
+}
+
 void ConfigStore::printStatus() const {
     Serial.println(F("=== Tentacle StackChan Config ==="));
     for (int i = 0; i < DeviceConfig::kMaxWifiSlots; ++i) {
@@ -94,6 +152,8 @@ void ConfigStore::printStatus() const {
     Serial.printf("  device_id    : %s\n", _cfg.device_id.c_str());
     Serial.printf("  device_secret: %s\n", maskSecret(_cfg.device_secret).c_str());
     Serial.printf("  device_cookie: %s\n", maskSecret(_cfg.device_cookie).c_str());
+    Serial.printf("  net_mode     : %s\n", _cfg.net_mode.c_str());
+    Serial.printf("  ble_paired   : %s\n", _cfg.isBlePaired() ? "true" : "false");
     Serial.printf("  pan_offset   : %.1f, pitch_zero: %.1f\n", _cfg.pan_offset, _cfg.pitch_zero);
     Serial.printf("  night_dim    : %s, tls_insecure: %s\n",
                   _cfg.night_dim ? "true" : "false",
@@ -101,7 +161,7 @@ void ConfigStore::printStatus() const {
     Serial.println(F("================================="));
 }
 
-bool ConfigStore::pollSerial(bool& requestPortal, bool& requestCalibrateHome, bool& requestReboot) {
+bool ConfigStore::pollSerial(bool& requestPairMode, bool& requestCalibrateHome, bool& requestReboot) {
     bool changed = false;
     while (Serial.available() > 0) {
         char c = static_cast<char>(Serial.read());
@@ -113,7 +173,7 @@ bool ConfigStore::pollSerial(bool& requestPortal, bool& requestCalibrateHome, bo
             _lineBuf = "";
             cmd.trim();
             if (!cmd.isEmpty()) {
-                handleLine(cmd, requestPortal, requestCalibrateHome, requestReboot);
+                handleLine(cmd, requestPairMode, requestCalibrateHome, requestReboot);
                 changed = true;
             }
         } else if (_lineBuf.length() < 1024) {
@@ -123,17 +183,19 @@ bool ConfigStore::pollSerial(bool& requestPortal, bool& requestCalibrateHome, bo
     return changed;
 }
 
-void ConfigStore::handleLine(const String& line, bool& requestPortal, bool& requestCalibrateHome, bool& requestReboot) {
+void ConfigStore::handleLine(const String& line, bool& requestPairMode, bool& requestCalibrateHome, bool& requestReboot) {
     if (line == "help") {
         Serial.println(F("Commands:"));
         Serial.println(F("  status"));
+        Serial.println(F("  net-mode <auto|wifi|ble>"));
+        Serial.println(F("  pair"));
+        Serial.println(F("  pair-clear"));
         Serial.println(F("  set-wifi <0-3> <ssid> <password>"));
         Serial.println(F("  set-server <wss://host/api/plugins/ext/stackchan/ws>"));
         Serial.println(F("  set-cred <device_id> <device_secret> [device_cookie]"));
         Serial.println(F("  set-json <json-object>"));
         Serial.println(F("  set-pitch-zero <deg 15-65>"));
         Serial.println(F("  set-tls-insecure <0|1>"));
-        Serial.println(F("  portal"));
         Serial.println(F("  calibrate-home"));
         Serial.println(F("  reboot"));
         Serial.println(F("  factory-reset"));
@@ -145,9 +207,21 @@ void ConfigStore::handleLine(const String& line, bool& requestPortal, bool& requ
         return;
     }
 
-    if (line == "portal") {
-        requestPortal = true;
-        Serial.println(F("[cfg] Entering AP config portal..."));
+    if (line == "pair") {
+        requestPairMode = true;
+        Serial.println(F("[cfg] Opening 60s BLE pairing window..."));
+        return;
+    }
+
+    if (line == "pair-clear") {
+        clearBlePairKey();
+        Serial.println(F("[cfg] Cleared BLE pairing key."));
+        return;
+    }
+
+    if (line.startsWith("net-mode ")) {
+        setNetMode(line.substring(9));
+        Serial.printf("[cfg] Saved net_mode: %s\n", _cfg.net_mode.c_str());
         return;
     }
 
@@ -259,6 +333,7 @@ void ConfigStore::handleLine(const String& line, bool& requestPortal, bool& requ
         if (doc["device_secret"].is<const char*>()) _cfg.device_secret = doc["device_secret"].as<const char*>();
         if (doc["secret"].is<const char*>()) _cfg.device_secret = doc["secret"].as<const char*>();
         if (doc["device_cookie"].is<const char*>()) _cfg.device_cookie = doc["device_cookie"].as<const char*>();
+        if (doc["net_mode"].is<const char*>()) _cfg.net_mode = normalizeNetMode(doc["net_mode"].as<const char*>());
         if (doc["ssid"].is<const char*>()) {
             _cfg.wifi[0].ssid     = doc["ssid"].as<const char*>();
             _cfg.wifi[0].password = doc["password"] | "";

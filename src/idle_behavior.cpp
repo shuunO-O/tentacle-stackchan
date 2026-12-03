@@ -26,6 +26,7 @@ uint32_t IdleBehavior::recommendedTelemetryMs() const {
 }
 
 uint32_t IdleBehavior::recommendedLoopDelayMs() const {
+    if (_screenOff) return 50;
     switch (_mode) {
         case PowerMode::Active:     return 5;
         case PowerMode::Idle:       return 15;
@@ -109,6 +110,7 @@ void IdleBehavior::transitionTo(
     applyPowerProfile(next, charging, face, led);
 
     if (next == PowerMode::LowBattery) {
+        _sleepEnteredMs = millis();
         M5StackChan.Motion.stop();
         M5StackChan.Motion.setTorqueEnabled(false);
         M5StackChan.setServoPowerEnabled(false);
@@ -116,13 +118,20 @@ void IdleBehavior::transitionTo(
         snprintf(buf, sizeof(buf), "{\"battery_pct\":%d,\"charging\":false}", batteryPct);
         emit("battery_low", String(buf));
     } else if (next == PowerMode::Sleep) {
+        _sleepEnteredMs = millis();
         if (charging) {
             hw.moveHead(true, 0.0f, true, -8.0f, 0.25f, true);
         } else {
+            M5StackChan.Motion.stop();
             M5StackChan.Motion.setTorqueEnabled(false);
             M5StackChan.setServoPowerEnabled(false);
         }
     } else if (next == PowerMode::Active && (prev == PowerMode::Sleep || prev == PowerMode::LowBattery)) {
+        _sleepEnteredMs = 0;
+        if (_screenOff) {
+            _screenOff = false;
+            face.setScreenOff(false);
+        }
         M5StackChan.setServoPowerEnabled(true);
         if (face.currentMood() == "sleepy") {
             face.setMood("neutral", 0.0f, 0.0f, 0);
@@ -151,6 +160,17 @@ void IdleBehavior::update(HardwareController& hw, FaceRenderer& face, LedPlayer&
         applyPowerProfile(_mode, t.charging, face, led);
     } else if (t.charging != _lastCharging) {
         _lastCharging = t.charging;
+        if (t.charging && _screenOff) {
+            _screenOff      = false;
+            _lastActivityMs = now;
+            face.setScreenOff(false);
+        }
+        if (!t.charging && _mode == PowerMode::Sleep) {
+            _sleepEnteredMs = now;
+            M5StackChan.Motion.stop();
+            M5StackChan.Motion.setTorqueEnabled(false);
+            M5StackChan.setServoPowerEnabled(false);
+        }
         applyPowerProfile(_mode, t.charging, face, led);
         char buf[80];
         snprintf(buf, sizeof(buf), "{\"charging\":%s,\"battery_pct\":%d}",
@@ -164,6 +184,11 @@ void IdleBehavior::update(HardwareController& hw, FaceRenderer& face, LedPlayer&
         if (t.charging || (validBat && t.battery_pct >= kLowBatteryExitPct)) {
             _lastActivityMs = now;
             transitionTo(PowerMode::Active, t.charging, t.battery_pct, hw, face, led);
+        } else if (!t.charging && !_screenOff && _sleepEnteredMs > 0 &&
+                   (now - _sleepEnteredMs >= kBatteryScreenOffAfterSleep)) {
+            _screenOff = true;
+            led.playOff();
+            face.setScreenOff(true);
         }
         return;  // Stay locked in LowBattery — never run ambient motion or wake up
     }
@@ -200,7 +225,27 @@ void IdleBehavior::update(HardwareController& hw, FaceRenderer& face, LedPlayer&
         transitionTo(target, t.charging, t.battery_pct, hw, face, led);
     }
 
-    if (_mode == PowerMode::Sleep || hw.isPresetRunning()) {
+    // Battery Sleep -> deep ScreenOff after 2 min of continuous sleep
+    if (_mode == PowerMode::Sleep) {
+        if (!t.charging && !_screenOff && _sleepEnteredMs > 0 &&
+            (now - _sleepEnteredMs >= kBatteryScreenOffAfterSleep)) {
+            _screenOff = true;
+            led.playOff();
+            face.setScreenOff(true);
+            Serial.println(F("[power] Battery sleep -> screen off."));
+        } else if (t.charging && _screenOff) {
+            _screenOff = false;
+            face.setScreenOff(false);
+        }
+        return;
+    }
+
+    if (_screenOff) {
+        _screenOff = false;
+        face.setScreenOff(false);
+    }
+
+    if (hw.isPresetRunning()) {
         return;
     }
     if (static_cast<int32_t>(now - _yieldUntilMs) < 0) {
