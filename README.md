@@ -73,8 +73,9 @@ pio device monitor
      ```
      常用串口命令还包括 `status`、`pair`（开启 60s 蓝牙配对）、`pair-clear`（清除绑定）、`calibrate`（校准回中）。
 
-## 相关仓库
+## 相关仓库与文档
 
+- 开发与协议指南：[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)
 - 后端服务：[shuunO-O/tentacle](https://github.com/shuunO-O/tentacle)
 - 鸿蒙客户端（BLE 手机中转）：[shuunO-O/tentacle-harmony](https://github.com/shuunO-O/tentacle-harmony)
 
