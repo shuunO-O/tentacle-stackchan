@@ -1,0 +1,144 @@
+name: Build and Release Firmware
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache PlatformIO packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+          restore-keys: |
+            pio-${{ runner.os }}-
+
+      - name: Install PlatformIO
+        run: python -m pip install --upgrade platformio
+
+      - name: Build ESP32-S3 firmware
+        run: pio run -e m5stack-cores3
+
+      - name: Package merged and app-only firmware binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          BUILD_DIR=".pio/build/m5stack-cores3"
+          DIST_DIR="dist"
+          mkdir -p "${DIST_DIR}"
+
+          BOOT_APP0="$(find "${HOME}/.platformio/packages" -path "*/framework-arduinoespressif32/tools/partitions/boot_app0.bin" | head -n 1)"
+          if [ -z "${BOOT_APP0}" ] || [ ! -f "${BOOT_APP0}" ]; then
+            echo "ERROR: boot_app0.bin not found under ~/.platformio/packages" >&2
+            exit 1
+          fi
+
+          ESPTOOL_BIN="$(find "${HOME}/.platformio/packages" -path "*/tool-esptool*/esptool" -type f -executable | head -n 1 || true)"
+          if [ -z "${ESPTOOL_BIN}" ]; then
+            python -m pip install --quiet esptool
+            ESPTOOL_CMD=(python -m esptool)
+          else
+            ESPTOOL_CMD=("${ESPTOOL_BIN}")
+          fi
+
+          MERGED_NAME="tentacle-stackchan-${VERSION}-merged.bin"
+          APP_NAME="tentacle-stackchan-${VERSION}-firmware.bin"
+
+          "${ESPTOOL_CMD[@]}" --chip esp32s3 merge-bin \
+            --flash-mode dio \
+            --flash-freq 80m \
+            --flash-size 16MB \
+            -o "${DIST_DIR}/${MERGED_NAME}" \
+            0x0 "${BUILD_DIR}/bootloader.bin" \
+            0x8000 "${BUILD_DIR}/partitions.bin" \
+            0xe000 "${BOOT_APP0}" \
+            0x10000 "${BUILD_DIR}/firmware.bin"
+
+          cp "${BUILD_DIR}/firmware.bin" "${DIST_DIR}/${APP_NAME}"
+
+          (
+            cd "${DIST_DIR}"
+            sha256sum "${MERGED_NAME}" "${APP_NAME}" > SHA256SUMS.txt
+          )
+          ls -lh "${DIST_DIR}"
+          cat "${DIST_DIR}/SHA256SUMS.txt"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tentacle-stackchan-firmware
+          path: dist/
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export TAG="${GITHUB_REF_NAME}"
+          export MERGED_NAME="tentacle-stackchan-${TAG}-merged.bin"
+          export APP_NAME="tentacle-stackchan-${TAG}-firmware.bin"
+
+          python3 - <<'PY'
+          import os, textwrap
+          tag = os.environ["TAG"]
+          merged = os.environ["MERGED_NAME"]
+          app = os.environ["APP_NAME"]
+          notes = textwrap.dedent(f"""\
+          ## Tentacle StackChan {tag}
+
+          面向 **M5Stack StackChan（CoreS3 / ESP32-S3）** 的预编译固件。
+
+          ### 产物说明
+          - `{merged}`：完整合并镜像（包含 bootloader / 分区表 / boot_app0 / 固件），适合**首次刷机**（从 `0x0` 烧录，会清空旧 NVS 配置）。
+          - `{app}`：纯应用分区镜像，适合**保留现有 Wi-Fi / 密钥 / 配对配置原地升级**（从 `0x10000` 烧录）。
+          - `SHA256SUMS.txt`：SHA-256 校验值。
+
+          ### 快速烧录（免安装 PlatformIO）
+          ```bash
+          # 首次完整刷机（清空旧配置）
+          esptool --chip esp32s3 --baud 921600 write-flash 0x0 {merged}
+
+          # 原地升级（保留 NVS 配置与蓝牙配对）
+          esptool --chip esp32s3 --baud 921600 write-flash 0x10000 {app}
+          ```
+          也可使用浏览器打开 [Espressif ESP Tool](https://espressif.github.io/esptool-js/)，按上述偏移地址直接网页刷入。
+          """)
+          with open("release_notes.md", "w", encoding="utf-8") as f:
+              f.write(notes)
+          PY
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              "dist/${MERGED_NAME}" \
+              "dist/${APP_NAME}" \
+              "dist/SHA256SUMS.txt" \
+              --clobber
+          else
+            gh release create "${TAG}" \
+              "dist/${MERGED_NAME}" \
+              "dist/${APP_NAME}" \
+              "dist/SHA256SUMS.txt" \
+              --title "Tentacle StackChan ${TAG}" \
+              --notes-file release_notes.md \
+              --generate-notes
+          fi

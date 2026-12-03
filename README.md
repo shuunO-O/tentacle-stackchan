@@ -24,7 +24,21 @@
 - **按需拍照视觉（GC0308）**：收到 `take_photo` 指令时临时唤醒正面 0.3MP 摄像头、预热 AEC/AWB 并以 PSRAM 压缩 JPEG（VGA 640×480 / QVGA 320×240）分片上传（自动适配 Wi-Fi 与 BLE 分片大小），拍完立即反初始化并恢复全部 I2C 传感器，平时零额外待机功耗。
 - **物理交互**：低延迟三区顶部触摸（即时表情反馈 + 点击/双击/长按/抚摸/前后滑动）、IMU 晃动与拿起检测、LTR-553 光线与接近传感、INA226 电量上报。
 
-## 编译与烧录
+## 刷入固件
+
+### 方式 1：下载预编译 Release 直接刷机（推荐，免编译）
+
+从 [Releases](https://github.com/shuunO-O/tentacle-stackchan/releases) 下载对应版本的预编译包，连接 USB-C 数据线后使用 `esptool`（`pip install esptool`）或网页版 [ESP Tool](https://espressif.github.io/esptool-js/) 刷入：
+
+```powershell
+# 首次刷机（完整合并镜像，从 0x0 写入，会清空旧 NVS 配置）
+esptool --chip esp32s3 --baud 921600 write-flash 0x0 tentacle-stackchan-v0.2.0-merged.bin
+
+# 已有配置原地升级（仅写入应用分区，保留 Wi-Fi / 服务器密钥 / 蓝牙配对）
+esptool --chip esp32s3 --baud 921600 write-flash 0x10000 tentacle-stackchan-v0.2.0-firmware.bin
+```
+
+### 方式 2：从源码编译与烧录
 
 ```powershell
 # 编译检查
